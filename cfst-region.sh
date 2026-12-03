@@ -65,18 +65,28 @@ if [ "$(uname -s)" = "Darwin" ]; then
 else
   OUT_DIR="${HOME}/Cloudflare优选IP"
 fi
+# 2026-12-03 第二轮实测后的修复（候选太少：连续两轮 全部结果.csv 只有 1 行）：
+#   根因：cfst 默认每个 /24 只随机测 1 个 IP（-h 原文：默认 每个 /24 段随机测速一个 IP），
+#   172.64.0.0/13 共 2048 个 /24，每轮只抽 2048 个；其中只有 1 个过了 TCP ≤200ms +
+#   丢包 ≤0.2 的门槛。丢包那档最严：cfst 每 IP 只 ping 4 次，丢 1 个包丢包率就是
+#   0.25 > 0.2，直接被筛掉；厦门电信到这段本来就丢包多。
+#   修复：-tlr 0.2 放宽到 0.5（4 次丢 2 个以内都进候选），真正的好坏由 TLS 阶段判断；
+#   候选上限 50→100，让 TLS 多测几个；打印候选数和未拿到地区码的数量，薄轮一眼能看出来。
+#   注意：-n 是测速线程数（默认 200，最多 1000），不是抽样数量，别动它。
 # 先按延迟取多少个候选，再用 curl 拿地区码 + 下载速度
-# 2026-11-11 改大：候选 30→50，抽样 -n 100→200，基数大了更容易抓到更快的
 # 2026-11-11 用户实测：只有 172.64 开头的能在小火箭里通，162.159/104.18 全超时，
 #   所以只保留 172.64.*，其他段就算延迟低也不要
-CANDIDATES="${CANDIDATES:-50}"
+CANDIDATES="${CANDIDATES:-100}"
 IP_PREFIX="${IP_PREFIX:-172.64.}"
 
 mkdir -p "$OUT_DIR"
 
 echo "==> [1/2] TCP 延迟测速中（每地区 Top ${TOP_N}，延迟上限 200ms）..."
 # TCP 模式最稳；-dd 跳过 cfst 自带下载（403 重灾区，改用 curl 补测）
-if ! "$CFST_BIN" -dd -tl 200 -tlr 0.2 -n 200 -o result.csv; then
+# -tlr 0.5（2026-12-03 由 0.2 放宽）：4 次 ping 丢 1 个包丢包率就是 0.25，0.2 会把
+#   所有丢过 1 个包的 IP 全筛掉，厦门电信到 172.64.* 本来就丢包多，候选只剩 1 个；
+#   放宽后真正的好坏由 TLS 阶段判断，烂的 TLS 耗时会把它排最后
+if ! "$CFST_BIN" -dd -tl 200 -tlr 0.5 -n 200 -o result.csv; then
   echo "!! CFST 延迟测速失败" >&2
   exit 1
 fi
@@ -139,6 +149,7 @@ cands = sorted(cands)[:candidates_n]
 if not cands:
     print(f"!! 延迟 200ms 内无 {ip_prefix}* 可用 IP")
     raise SystemExit(1)
+print(f"172.64.* 候选：{len(cands)} 个（TCP ≤200ms，丢包 ≤0.5，进 TLS 阶段）")
 
 def tls_probe(ip):
     """TLS 握手测速：用用户自己的域名 tomxbb.eu.cc 作 SNI，直连候选 IP。
@@ -260,6 +271,9 @@ def format_line(ip, lat, tls_ms, serves, country, flag):
 groups = collections.defaultdict(list)
 for (lat, ip), (colo, tls_ms, serves, mbps, _method) in zip(cands, probed):
     groups[colo].append((tls_ms, lat, ip, mbps, serves))
+na_count = len(groups.get("N/A", []))
+if na_count:
+    print(f"其中 {na_count} 个未拿到地区码（TLS 探针和 speed.cloudflare.com 兜底都失败）")
 
 date_str = datetime.date.today().strftime("%Y-%m-%d")
 lines = [f"Cloudflare 优选 IP（{date_str}）", "=" * 60]
