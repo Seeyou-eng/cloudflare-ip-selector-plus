@@ -35,5 +35,5 @@ chmod +x cfst cfst-region.sh 2>/dev/null || true
 echo ""
 echo "==> ✅ 安装完成！"
 echo "    验证:  ./cfst -v"
-echo "    用法:  ./cfst-region.sh              # 默认 SIN,NRT,HKG，每地区 Top 4"
+echo "    用法:  ./cfst-region.sh              # 默认 HKG,TPE,NRT,LAX,SIN,ICN（香港、台湾、日本、美国、新加坡、韩国），每地区 Top 4"
 echo "           ./cfst-region.sh \"SIN,NRT\" 6  # 指定地区 + 每地区取 6 个"

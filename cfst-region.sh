@@ -19,9 +19,24 @@
 #      响应头里抠 colo:，轻、快、不吃 403
 #   5. 先用 /__down?bytes=0 预检（流量为 0），通了再下真的文件，
 #      失败原因分得清：预检不通是连通性问题，下载 0 是测速地址问题
+# 2026-12-03 GitHub 核实 + TLS 握手阶段（用户实测：TCP 延迟低，但小火箭 VLESS 延迟高）：
+#   GitHub API 2026-12-03 实测：XIU2 仍是最可靠引擎（★30,433，最新 release v2.3.5
+#   2026-04-29，即当前版本，无需升级）；badafans/better-cloudflare-ip ★3,470
+#   有 TLS 模式但 2026-05-25 后未更新；cf-speed-dns ★1,613 当天仍在更新但只是
+#   cfst 封装、只测 TCP；cf-ip-picker（TLS/ECH 握手 + 自定义 SNI，方法最对）
+#   ★0、2026-09-13 新项目，未采用；CFIP（xinerqu，★23，Windows 专属）点出
+#   1034 问题：部分 IP 不服务你的域名；svip-s/cloudflare_ip 是别人在陕西移动
+#   测好的现成表，不适用厦门电信，已排除。
+#   结论：引擎不动，在本脚本里补一个 TLS 阶段——curl 直连候选 IP、SNI 用用户
+#   自己的域名 tomxbb.eu.cc，测 TLS 握手耗时（time_appconnect），同时校验该 IP
+#   是否真的服务这个域名（HTTP 200 才算，403/1034 排最后并标注）。
+#   最终按 TLS 握手耗时排名，不再只按 TCP 延迟排名。
+#   ip.txt 已按 Cloudflare 官方列表（2026-12-03 拉取）刷新：104.16.0.0/12
+#   拆成 104.16.0.0/13 + 104.24.0.0/14（104.28-31 已不是 CF 段），
+#   172.64.0.0/13 补上 172.68-172.71 与 172.64.228.0/24；仍只保留 172.64.*。
 #
 #  用法：
-#    ./cfst-region.sh                      # 默认 SIN,NRT,HKG，每地区 Top 4
+#    ./cfst-region.sh                      # 默认 HKG,TPE,NRT,LAX,SIN,ICN（香港、台湾、日本、美国、新加坡、韩国），每地区 Top 4
 #    ./cfst-region.sh "SIN,NRT"            # 只测指定地区
 #    ./cfst-region.sh "SIN,NRT" 6          # 指定地区 + 每地区取 6 个
 #
@@ -42,7 +57,7 @@ CFST_BIN="./cfst"
 DL_URL_HTTPS="https://speed.cloudflare.com/__down?bytes=2000000"
 DL_URL_HTTP="http://speed.cloudflare.com/__down?bytes=50000000"
 
-COLOS="${1:-SIN,NRT,HKG}"
+COLOS="${1:-HKG,TPE,NRT,LAX,SIN,ICN}"
 TOP_N="${2:-4}"
 PORT=443
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -70,7 +85,7 @@ if [ ! -f result.csv ]; then
   exit 1
 fi
 
-echo "==> [2/2] 为延迟最低的 ${CANDIDATES} 个 IP 补测地区码 + 下载速度（trace 拿地区 + bytes=0 预检 + 下载）..."
+echo "==> [2/2] 为延迟最低的 ${CANDIDATES} 个 IP 补测 TLS 握手 + 地区码 + 下载速度（TLS 握手用你自己的域名 tomxbb.eu.cc 作 SNI，trace 拿地区，bytes=0 预检，curl 补下载）..."
 COLOS="$COLOS" TOP_N="$TOP_N" PORT="$PORT" OUT_DIR="$OUT_DIR" \
 CANDIDATES="$CANDIDATES" IP_PREFIX="$IP_PREFIX" DL_URL_HTTPS="$DL_URL_HTTPS" DL_URL_HTTP="$DL_URL_HTTP" \
 env -u PYTHONPATH python3 << 'PYEOF'
@@ -93,11 +108,13 @@ COUNTRY = {
     "SEA": ("美国", "🇺🇸"), "FRA": ("德国", "🇩🇪"),
     "ORD": ("美国", "🇺🇸"), "DFW": ("美国", "🇺🇸"), "ATL": ("美国", "🇺🇸"),
     "DEN": ("美国", "🇺🇸"), "EWR": ("美国", "🇺🇸"), "MIA": ("美国", "🇺🇸"),
+    "IAD": ("美国", "🇺🇸"),
 }
 REGION_NAMES = {
     "HKG": "香港", "NRT": "日本", "KHH": "台湾", "TPE": "台湾", "SIN": "新加坡",
     "ICN": "韩国", "LAX": "美国", "SJC": "美国", "SEA": "美国", "FRA": "德国",
-    "ORD": "美国", "DFW": "美国", "ATL": "美国",
+    "ORD": "美国", "DFW": "美国", "ATL": "美国", "DEN": "美国", "EWR": "美国",
+    "MIA": "美国", "IAD": "美国",
 }
 requested = [c.strip().upper() for c in colo_csv.split(",") if c.strip()]
 
@@ -123,9 +140,42 @@ if not cands:
     print(f"!! 延迟 200ms 内无 {ip_prefix}* 可用 IP")
     raise SystemExit(1)
 
+def tls_probe(ip):
+    """TLS 握手测速：用用户自己的域名 tomxbb.eu.cc 作 SNI，直连候选 IP。
+    一次请求拿三样东西：TLS 握手耗时（time_appconnect，小火箭真正要付的成本）、
+    地区码（trace 回包里的 colo=）、该 IP 是否真的服务这个域名（HTTP 200 才算，
+    403/1034 说明这 IP 不服务你的域名，TCP 再快也不能用）。
+    返回 (colo, tls_ms, serves)：serves 为 True/False/None（None = 没测到，如连接失败）。"""
+    try:
+        r = subprocess.run(
+            ["curl", "-s", "--max-time", "8",
+             "--resolve", f"tomxbb.eu.cc:443:{ip}",
+             "-w", "\n%{time_appconnect} %{http_code}",
+             "https://tomxbb.eu.cc/cdn-cgi/trace"],
+            capture_output=True, text=True, timeout=12)
+        out = r.stdout or ""
+        lines = out.strip().splitlines()
+        if not lines:
+            return None, None, None
+        parts = lines[-1].split()
+        if len(parts) < 2:
+            return None, None, None
+        try:
+            tls_ms = float(parts[0]) * 1000
+        except ValueError:
+            tls_ms = None
+        code = parts[1]
+        m = re.search(r"(?m)^colo=([A-Z]{3})\s*$", out)
+        colo = m.group(1) if m else None
+        serves = (code == "200")
+        return colo, tls_ms, serves
+    except Exception:
+        return None, None, None
+
 def get_colo(ip):
     """用 /cdn-cgi/trace 拿地区码，几百字节，不用下载。
-    先 HTTPS 443，失败再试 HTTP 80，解析回包里的 colo=XXX。"""
+    先 HTTPS 443，失败再试 HTTP 80，解析回包里的 colo=XXX。
+    现只作 TLS 探针拿不到地区码时的兜底。"""
     for scheme, resolve_port in (("https", 443), ("http", 80)):
         try:
             r = subprocess.run(
@@ -175,22 +225,41 @@ def download_mbps(ip):
     return 0.0
 
 def probe(ip):
-    """三步：trace 拿地区码 -> bytes=0 预检 -> 下载测速。
-    返回 (colo, mbps, 方法)。"""
-    colo = get_colo(ip)
+    """四步：TLS 握手（用户域名，拿地区码 + TLS 耗时 + 是否服务该域名）
+    -> 拿不到地区码时用 speed.cloudflare.com 补拿
+    -> bytes=0 预检 -> 下载测速。
+    返回 (colo, tls_ms, serves, mbps, 方法)。"""
+    colo, tls_ms, serves = tls_probe(ip)
+    if colo is None:
+        colo = get_colo(ip)
     if not precheck(ip):
-        return colo, 0.0, "precheck-fail"
+        return colo, tls_ms, serves, 0.0, "precheck-fail"
     mbps = download_mbps(ip)
-    return colo, mbps, "ok"
+    return colo, tls_ms, serves, mbps, "ok"
 
 from concurrent.futures import ThreadPoolExecutor
 with ThreadPoolExecutor(max_workers=10) as ex:
     probed = list(ex.map(lambda c: probe(c[1]), cands))
 
-# 按地区分组
+# 按地区分组；排名按 TLS 握手耗时（TLS 才是小火箭真正付的成本），
+# 服务该域名的优先，不服务该域名的（serves=False，如 1034）排最后
+def rank_key(x):
+    tls_ms, lat, ip, mbps, serves = x
+    tier = 0 if serves is True else (1 if serves is None else 2)
+    return (tier, tls_ms if tls_ms is not None else 1e9, lat)
+
+def format_line(ip, lat, tls_ms, serves, country, flag):
+    if tls_ms is not None:
+        line = f"{ip}:{port}#{country} {flag} TCP {lat:.0f}ms TLS {tls_ms:.0f}ms"
+    else:
+        line = f"{ip}:{port}#{country} {flag} TCP {lat:.0f}ms TLS 失败"
+    if serves is False:
+        line += " 不服务域名"
+    return line
+
 groups = collections.defaultdict(list)
-for (lat, ip), (colo, mbps, _method) in zip(cands, probed):
-    groups[colo].append((lat, ip, mbps))
+for (lat, ip), (colo, tls_ms, serves, mbps, _method) in zip(cands, probed):
+    groups[colo].append((tls_ms, lat, ip, mbps, serves))
 
 date_str = datetime.date.today().strftime("%Y-%m-%d")
 lines = [f"Cloudflare 优选 IP（{date_str}）", "=" * 60]
@@ -201,12 +270,12 @@ for colo in requested:
     if colo not in groups:
         lines.append(f"# {colo}（{name}）: 本轮未测到可用 IP")
         continue
-    top = sorted(groups[colo], key=lambda x: x[0])[:top_n]
+    top = sorted(groups[colo], key=rank_key)[:top_n]
     lines.append(f"# {colo}（{name}）:")
     with open(os.path.join(out_dir, f"{colo}-{name}.txt"), "w", encoding="utf-8") as f:
-        f.write(f"# {colo}（{name}）Cloudflare 优选 IP Top{len(top)}（{date_str}）\n")
-        for lat, ip, mbps in top:
-            line = f"{ip}:{port}#{country} {flag} {lat:.0f}ms"
+        f.write(f"# {colo}（{name}）Cloudflare 优选 IP Top{len(top)}（{date_str}，按 TLS 握手耗时排）\n")
+        for tls_ms, lat, ip, mbps, serves in top:
+            line = format_line(ip, lat, tls_ms, serves, country, flag)
             lines.append(line)
             f.write(line + "\n")
 
@@ -216,20 +285,25 @@ if extra:
     lines.append("# 其他地区（本轮测到，供参考）:")
     for colo in sorted(extra):
         country, flag = COUNTRY.get(colo, (colo, ""))
-        for lat, ip, mbps in sorted(groups[colo], key=lambda x: x[0])[:2]:
-            lines.append(f"{ip}:{port}#{country} {flag} {lat:.0f}ms")
+        for tls_ms, lat, ip, mbps, serves in sorted(groups[colo], key=rank_key)[:2]:
+            lines.append(format_line(ip, lat, tls_ms, serves, country, flag))
 
 with open(os.path.join(out_dir, "最优IP-汇总.txt"), "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
 
 with open(os.path.join(out_dir, "全部结果.csv"), "w", encoding="utf-8-sig", newline="") as f:
     w = csv.writer(f)
-    w.writerow(["IP地址", "平均延迟(ms)", "下载速度(Mbps)", "地区码"])
-    for (lat, ip), (colo, mbps, _m) in zip(cands, probed):
-        w.writerow([ip, f"{lat:.2f}", f"{mbps:.2f}", colo])
+    w.writerow(["IP地址", "TCP延迟(ms)", "TLS握手(ms)", "下载速度(Mbps)", "地区码", "服务域名"])
+    for (lat, ip), (colo, tls_ms, serves, mbps, _m) in zip(cands, probed):
+        w.writerow([ip, f"{lat:.2f}", f"{tls_ms:.2f}" if tls_ms is not None else "",
+                    f"{mbps:.2f}", colo,
+                    "是" if serves is True else ("否" if serves is False else "未知")])
 
 print("\n".join(lines))
 print(f"\n✅ 已更新: {out_dir}")
-print("   说明：地区码来自 /cdn-cgi/trace，下载速度记在 全部结果.csv 里；预检不通的下载记为 0，若下载全为 0，说明测速地址仍被拦，请换时间或换网络再测")
+print("   说明：排名按 TLS 握手耗时（SNI 用你自己的域名 tomxbb.eu.cc），不是 TCP 延迟；")
+print("   地区码来自 /cdn-cgi/trace，下载速度与 TLS 耗时记在 全部结果.csv 里；")
+print("   标“不服务域名”的 IP 不服务 tomxbb.eu.cc，别填进小火箭；预检不通的下载记为 0，")
+print("   若下载全为 0，说明测速地址仍被拦，请换时间或换网络再测")
 PYEOF
 echo "==> 完成"
